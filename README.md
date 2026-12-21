@@ -1,3 +1,5 @@
+> **This is SlipperSlopper**, an unofficial build of PrusaSlicer 2.9.8 with a fix for the Benchy hull line. Read [slipperslopper/README.md](slipperslopper/README.md) first. The rest of this file is PrusaSlicer's own README. Not made or supported by Prusa Research.
+
 
 ![PrusaSlicer logo](/resources/icons/PrusaSlicer.png?raw=true)
 

@@ -287,6 +287,11 @@ AboutDialog::AboutDialog()
             "<html>"
             "<body bgcolor= %1% link= %2%>"
             "<font color=%3%>"
+            // SlipperSlopper: the AGPL notice that this is a modified build (section 5a).
+            "<b>SlipperSlopper</b> is an unofficial build of PrusaSlicer " SLIC3R_VERSION ", modified by Joachim Svela with Paul Tsigakis, December 2026. "
+            "Not made or supported by Prusa Research. Source: "
+            "<a href=\"https://github.com/ohjay93/SlipperSlopper\">github.com/ohjay93/SlipperSlopper</a>"
+            "<br /><br />"
             "%4% &copy; 2016-2026 Prusa Research. <br />"
             "%5% &copy; 2011-2018 Alessandro Ranellucci. <br />"
             "<a href=\"http://slic3r.org/\">Slic3r</a> %6% "

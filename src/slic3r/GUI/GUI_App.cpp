@@ -302,10 +302,13 @@ private:
             version = _L("Version") + " " + std::string(SLIC3R_VERSION);
 
             // credits infornation
-            credits = "\n" + title + " " +
+            // SlipperSlopper: the AGPL notice that this is a modified build (section 5a).
+            credits = "\n" + title + " is an unofficial build of PrusaSlicer " SLIC3R_VERSION ", modified by Joachim Svela with Paul Tsigakis, December 2026. "
+                "Not made or supported by Prusa Research.\n"
+                "Source: github.com/ohjay93/SlipperSlopper\n\n"
+                "PrusaSlicer is developed by Prusa Research and " +
                 _L("is based on Slic3r by Alessandro Ranellucci and the RepRap community.") + "\n\n" +
-                _L("Developed by Prusa Research.") + "\n\n" +
-                _L("Licensed under GNU AGPLv3.") + "\n\n\n\n\n\n\n";
+                _L("Licensed under GNU AGPLv3.") + "\n";
 
             title_font = version_font = credits_font = init_font;
         }

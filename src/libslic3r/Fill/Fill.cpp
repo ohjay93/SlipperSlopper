@@ -204,8 +204,8 @@ std::vector<SurfaceFill> group_fills(const Layer &layer)
 		        // Calculate the actual flow we'll be using for this infill.
 		        params.bridge = is_bridge || Fill::use_bridge_flow(params.pattern);
 				params.flow   = params.bridge ?
-					// Always enable thick bridges for internal bridges.
-					layerm.bridging_flow(extrusion_role, surface.is_bridge() && ! surface.is_external()) :
+					// Internal bridges follow thick_internal_bridges and internal_bridge_flow_ratio (backported from 3.0).
+					layerm.bridging_flow(extrusion_role, (surface.is_bridge() && ! surface.is_external()) ? BridgeType::Internal : BridgeType::External) :
 					layerm.flow(extrusion_role, (surface.thickness == -1) ? layer.height : surface.thickness);
 
 				// Calculate flow spacing for infill pattern generation.

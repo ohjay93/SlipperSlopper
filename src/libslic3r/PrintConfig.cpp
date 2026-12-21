@@ -753,6 +753,32 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(1));
 
+    // Backported from PrusaSlicer 3.0 (upstream commit 3f6a39923c, PD-1215), same key and default.
+    def = this->add("internal_bridge_flow_ratio", coFloat);
+    def->label = L("Internal bridge flow ratio");
+    def->category = L("Advanced");
+    def->tooltip = L("This factor affects the amount of plastic for internal bridges, "
+                   "which are the first solid layers printed over sparse infill. "
+                   "Set to zero to use the bridge flow ratio.");
+    def->min = 0;
+    def->max = 2;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0));
+
+    // PrusaSlicer-Bulge only (not in upstream).
+    def = this->add("internal_bridge_wall_gap", coFloat);
+    def->label = L("Internal bridge wall gap");
+    def->category = L("Advanced");
+    def->tooltip = L("Experimental. Stops internal bridges (the first solid layer printed over sparse infill) "
+                   "this far from the perimeters, like Cura pulls its first skin layer back from the walls. "
+                   "The strip next to the perimeters is printed as sparse infill instead, so less plastic "
+                   "presses on the walls where the solid infill starts. Set to zero to disable.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->max = 2;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0));
+
     def = this->add("top_one_perimeter_type", coEnum);
     def->label = L("Single perimeter on top surfaces");
     def->category = L("Layers and Perimeters");
@@ -3689,6 +3715,17 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Layers and Perimeters");
     def->tooltip = L("If enabled, bridges are more reliable, can bridge longer distances, but may look worse. "
                      "If disabled, bridges look better but are reliable just for shorter bridged distances.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(true));
+
+    // Backported from PrusaSlicer 3.0 (upstream commit 3f6a39923c, PD-1215), same key and default.
+    def = this->add("thick_internal_bridges", coBool);
+    def->label = L("Thick internal bridges");
+    def->category = L("Layers and Perimeters");
+    def->tooltip = L("If enabled, internal bridges (the first solid layers printed over "
+                     "sparse infill) are printed with round extrusions of the nozzle diameter "
+                     "scaled by the flow ratio, which makes them more reliable. "
+                     "If disabled, they are printed with the regular layer height.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(true));
 

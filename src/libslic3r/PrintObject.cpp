@@ -843,7 +843,11 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "infill_extruder"
             || opt_key == "solid_infill_extruder"
             || opt_key == "infill_extrusion_width"
-            || opt_key == "bridge_angle") {
+            || opt_key == "bridge_angle"
+            // Internal bridges: their flow decides where bridge_over_infill() places them.
+            || opt_key == "thick_internal_bridges"
+            || opt_key == "internal_bridge_flow_ratio"
+            || opt_key == "internal_bridge_wall_gap") {
             steps.emplace_back(posPrepareInfill);
         } else if (
                opt_key == "top_fill_pattern"
@@ -2050,7 +2054,7 @@ void PrintObject::bridge_over_infill()
             if (clustered_layers_for_threads.empty() ||
                 this->get_layer(clustered_layers_for_threads.back().back())->print_z <
                     this->get_layer(pair.first)->print_z -
-                        this->get_layer(pair.first)->regions()[0]->bridging_flow(frSolidInfill, true).height() * target_flow_height_factor -
+                        this->get_layer(pair.first)->regions()[0]->bridging_flow(frSolidInfill, BridgeType::Internal).height() * target_flow_height_factor -
                         EPSILON ||
                 intersection(layer_area_covered_by_candidates[clustered_layers_for_threads.back().back()],
                              layer_area_covered_by_candidates[pair.first])
@@ -2393,8 +2397,8 @@ void PrintObject::bridge_over_infill()
                 }
 
                 // Gather deep infill areas, where thick bridges fit
-                coordf_t spacing            = surfaces_by_layer[lidx].front().region->bridging_flow(frSolidInfill, true).scaled_spacing();
-                coordf_t target_flow_height = surfaces_by_layer[lidx].front().region->bridging_flow(frSolidInfill, true).height() *
+                coordf_t spacing            = surfaces_by_layer[lidx].front().region->bridging_flow(frSolidInfill, BridgeType::Internal).scaled_spacing();
+                coordf_t target_flow_height = surfaces_by_layer[lidx].front().region->bridging_flow(frSolidInfill, BridgeType::Internal).height() *
                                               target_flow_height_factor;
                 Polygons deep_infill_area = gather_areas_w_depth(po, lidx, target_flow_height);
 
@@ -2453,7 +2457,7 @@ void PrintObject::bridge_over_infill()
                 std::vector<CandidateSurface> expanded_surfaces;
                 expanded_surfaces.reserve(surfaces_by_layer[lidx].size());
                 for (const CandidateSurface &candidate : surfaces_by_layer[lidx]) {
-                    const Flow &flow              = candidate.region->bridging_flow(frSolidInfill, true);
+                    const Flow &flow              = candidate.region->bridging_flow(frSolidInfill, BridgeType::Internal);
                     Polygons    area_to_be_bridge = expand(candidate.new_polys, flow.scaled_spacing());
                     area_to_be_bridge             = intersection(area_to_be_bridge, deep_infill_area);
 
@@ -2543,6 +2547,19 @@ void PrintObject::bridge_over_infill()
                 continue;
             Layer *layer = po->get_layer(lidx);
 
+            // PrusaSlicer-Bulge: internal_bridge_wall_gap. The strip of the region's fill area that lies within
+            // the gap of the perimeters. Internal bridges are kept out of it; it is printed as sparse infill instead.
+            // Empty when the gap is zero (the default), which keeps upstream behaviour.
+            // Uses fill_expolygons(), which this step never modifies: this loop runs layers in parallel and replaces
+            // m_fill_surfaces, and the band is also read for the layer above (lidx + 1).
+            auto wall_gap_band = [](const LayerRegion *region) -> Polygons {
+                const double gap = region->region().config().internal_bridge_wall_gap.value;
+                if (gap <= 0.)
+                    return {};
+                Polygons fill_area = to_polygons(region->fill_expolygons());
+                return diff(fill_area, shrink(fill_area, float(scale_(gap))));
+            };
+
             Polygons cut_from_infill{};
             if (surfaces_by_layer.find(lidx) != surfaces_by_layer.end()) {
                 for (const auto &surface : surfaces_by_layer.at(lidx)) {
@@ -2553,8 +2570,11 @@ void PrintObject::bridge_over_infill()
             Polygons additional_ensuring_areas{};
             if (surfaces_by_layer.find(lidx + 1) != surfaces_by_layer.end()) {
                 for (const auto &surface : surfaces_by_layer.at(lidx + 1)) {
-                    auto additional_area = diff(surface.new_polys,
-                                                shrink(surface.new_polys, surface.region->flow(frSolidInfill).scaled_spacing()));
+                    // With a wall gap, the bridge above ends short of the perimeters, so anchor only its trimmed edge.
+                    const Polygons band_above   = wall_gap_band(surface.region);
+                    const Polygons bridge_above = band_above.empty() ? surface.new_polys : diff(surface.new_polys, band_above);
+                    auto additional_area = diff(bridge_above,
+                                                shrink(bridge_above, surface.region->flow(frSolidInfill).scaled_spacing()));
                     additional_ensuring_areas.insert(additional_ensuring_areas.end(), additional_area.begin(), additional_area.end());
                 }
             }
@@ -2581,7 +2601,15 @@ void PrintObject::bridge_over_infill()
                                 Surface tmp{*surface, {}};
                                 tmp.surface_type = stInternalBridge;
                                 tmp.bridge_angle = cs.bridge_angle;
-                                for (const ExPolygon &ep : union_ex(cs.new_polys)) {
+                                ExPolygons bridge_expolys = union_ex(cs.new_polys);
+                                // PrusaSlicer-Bulge: internal_bridge_wall_gap. Keep the bridge out of the strip along
+                                // the perimeters and print that strip as sparse infill, as Cura does with its first skin.
+                                if (const Polygons band = wall_gap_band(region); ! band.empty()) {
+                                    for (const ExPolygon &ep : intersection_ex(bridge_expolys, band))
+                                        new_surfaces.emplace_back(stInternal, ep);
+                                    bridge_expolys = diff_ex(bridge_expolys, band);
+                                }
+                                for (const ExPolygon &ep : bridge_expolys) {
                                     new_surfaces.emplace_back(tmp, ep);
                                 }
                                 break;
