@@ -12,11 +12,18 @@
 #include "GLCanvas3D.hpp"
 #include "Plater.hpp"
 #include "NotificationManager.hpp"
+#include "Selection.hpp"
+#include "Gizmos/GLGizmosManager.hpp"
+#include "libslic3r/Model.hpp"
+#include <functional>
 
 #include <wx/glcanvas.h>
 
 #include <boost/nowide/convert.hpp>
 #include <boost/log/trivial.hpp>
+#include <boost/algorithm/string.hpp>
+#include <fstream>
+#include <cstdlib>
 #include "I18N.hpp"
 
 #include <bitset>
@@ -55,6 +62,10 @@ static const std::vector<int> _3DCONNEXION_DEVICES =
     0xc636,	/* 50742 spacemouse module */
     0xc640,	/* 50752 nulooq */
     0xc652, /* 50770 3Dconnexion universal receiver *TESTED* */
+    // SlipperSlopper: newer models, from pyspacemouse devices.toml.
+    0xc638, /* spacemouse pro wireless bluetooth */
+    0xc63a, /* spacemouse wireless (new) */
+    0xc641, /* spacemouse (usb) */
 };
 
 namespace Slic3r {
@@ -140,6 +151,9 @@ static std::string format_device_string(int vid, int pid)
     case 0xc636: { ret += "spacemouse module"; break; }
     case 0xc640: { ret += "nulooq"; break; }
     case 0xc652: { ret += "3Dconnexion universal receiver"; break; }
+    case 0xc638: { ret += "spacemouse pro wireless bluetooth"; break; }
+    case 0xc63a: { ret += "spacemouse wireless (new)"; break; }
+    case 0xc641: { ret += "spacemouse (usb)"; break; }
     default:     { ret += "UNKNOWN"; break; }
     }
 
@@ -320,45 +334,51 @@ bool Mouse3DController::State::process_mouse_wheel()
 }
 #endif // _WIN32
 
-bool Mouse3DController::State::apply(const Mouse3DController::Params &params, Camera& camera)
+void Mouse3DController::State::append_marker(unsigned int index)
 {
-    if (! wxGetApp().IsActive())
-        return false;
-
-    std::deque<QueueItem> input_queue;
-    {
-    	// Atomically move m_input_queue to input_queue.
-    	std::scoped_lock<std::mutex> lock(m_input_queue_mutex);
-    	input_queue = std::move(m_input_queue);
-        m_input_queue.clear();
-    }
-
-    for (const QueueItem &input_queue_item : input_queue) {
-    	if (input_queue_item.is_translation()) {
-            Vec3d translation = params.swap_yz ? Vec3d(input_queue_item.vector.x(), - input_queue_item.vector.z(), input_queue_item.vector.y()) : input_queue_item.vector;
-            double zoom_factor = camera.min_zoom() / camera.get_zoom();
-	        camera.set_target(camera.get_target() + zoom_factor * params.translation.scale * (translation.x() * camera.get_dir_right() + translation.z() * camera.get_dir_up()));
-            if (translation.y() != 0.0)
-                camera.update_zoom(params.zoom.scale * translation.y());
-        } else if (input_queue_item.is_rotation()) {
-            Vec3d rot = params.rotation.scale * input_queue_item.vector * (PI / 180.);
-            if (params.swap_yz)
-                rot = Vec3d(rot.x(), -rot.z(), rot.y());
-            camera.rotate_local_around_target(Vec3d(rot.x(), - rot.z(), rot.y()));
-	    } else {
-	    	assert(input_queue_item.is_buttons());
-	        switch (input_queue_item.type_or_buttons) {
-	        case 0: camera.update_zoom(1.0); break;
-	        case 1: camera.update_zoom(-1.0); break;
-            default: break;
-	        }
-    	}
-    }
-
-    return ! input_queue.empty();
+    std::scoped_lock<std::mutex> lock(m_input_queue_mutex);
+    m_input_queue.emplace_back(QueueItem::marker(index));
 }
 
-// Load the device parameter database from appconfig. To be called on application startup.
+std::deque<Mouse3DController::State::QueueItem> Mouse3DController::State::take_queue()
+{
+    std::scoped_lock<std::mutex> lock(m_input_queue_mutex);
+    std::deque<QueueItem> out = std::move(m_input_queue);
+    m_input_queue.clear();
+    return out;
+}
+
+// SlipperSlopper: button bit n of the report (after the report id) is button number n, as in pyspacemouse and spacenavd:
+// on the SpaceMouse Pro 0 = Menu, 1 = Fit, 2 = T, 4 = R, 5 = F, 8 = Roll, 12..15 = 1..4, 22 = Esc, 26 = Lock;
+// on two-button models 0 = left, 1 = right. A button fires once, when it goes down (the old code fired on every report
+// while a button was held and only for the lowest one).
+bool Mouse3DController::State::update_buttons(const unsigned char* data, size_t length, bool enabled, size_t input_queue_max_size)
+{
+    length = std::min(length, m_prev_buttons.size());
+    {
+        std::string hex;
+        char buf[4];
+        for (size_t i = 0; i < length; ++i) {
+            snprintf(buf, sizeof(buf), "%02x", data[i]);
+            hex += (i == 0 ? "" : " ") + std::string(buf);
+        }
+        std::scoped_lock<std::mutex> lock(m_diag_mutex);
+        m_last_button_report = hex;
+    }
+    bool queued = false;
+    for (size_t i = 1; i < m_prev_buttons.size(); ++i) {
+        const unsigned char now = i < length ? data[i] : 0;
+        const unsigned char went_down = now & ~m_prev_buttons[i];
+        m_prev_buttons[i] = now;
+        for (unsigned int bit = 0; bit < 8; ++bit)
+            if (enabled && (went_down & (1u << bit))) {
+                this->append_button(unsigned(8 * (i - 1) + bit), input_queue_max_size);
+                queued = true;
+            }
+    }
+    return queued;
+}
+
 void Mouse3DController::load_config(const AppConfig &appconfig)
 {
 	// We do not synchronize m_params_by_device with the background thread explicitely 
@@ -386,6 +406,19 @@ void Mouse3DController::load_config(const AppConfig &appconfig)
 	    params.rotation.deadzone = std::clamp(rotation_deadzone, 0.0f, Params::MaxRotationDeadzone);
 	    params.zoom.scale = Params::DefaultZoomScale * std::clamp(zoom_speed, 0.1, 10.0);
         params.swap_yz = swap_yz;
+        // SlipperSlopper settings, stored in the same section.
+        const std::string section = "mouse_device:" + device_name;
+        params.buttons_enabled = appconfig.get_bool(section, "buttons_enabled");
+        params.orbit_selection = appconfig.get_bool(section, "orbit_selection");
+        std::vector<std::string> pairs;
+        const std::string actions = appconfig.get(section, "button_actions");
+        if (! actions.empty())
+            boost::split(pairs, actions, boost::is_any_of(","));
+        for (const std::string &pair : pairs) {
+            const size_t colon = pair.find(':');
+            if (colon != std::string::npos && colon > 0)
+                params.button_actions[unsigned(std::atoi(pair.substr(0, colon).c_str()))] = pair.substr(colon + 1);
+        }
         m_params_by_device[device_name] = std::move(params);
 	}
 }
@@ -402,6 +435,14 @@ void Mouse3DController::save_config(AppConfig &appconfig) const
 	    // Store current device parameters into the config
         appconfig.set_mouse_device(device_name, params.translation.scale / Params::DefaultTranslationScale, params.translation.deadzone,
             params.rotation.scale / Params::DefaultRotationScale, params.rotation.deadzone, params.zoom.scale / Params::DefaultZoomScale, params.swap_yz);
+        // SlipperSlopper settings (set_mouse_device() rewrites the section, so these go after it).
+        const std::string section = "mouse_device:" + device_name;
+        appconfig.set(section, "buttons_enabled", params.buttons_enabled ? "1" : "0");
+        appconfig.set(section, "orbit_selection", params.orbit_selection ? "1" : "0");
+        std::string actions;
+        for (const auto &[button, action] : params.button_actions)
+            actions += (actions.empty() ? "" : ",") + std::to_string(button) + ":" + action;
+        appconfig.set(section, "button_actions", actions);
     }
 }
 
@@ -424,8 +465,433 @@ bool Mouse3DController::apply(Camera& camera)
     }
 #endif // _WIN32
 
-    return m_state.apply(m_params, camera);
+    if (! m_sim && ! wxGetApp().IsActive())
+        return false;
+
+    const Params &params = m_params;
+    std::deque<State::QueueItem> input_queue = m_state.take_queue();
+
+    Plater     *plater = wxGetApp().plater();
+    GLCanvas3D *view3d = plater != nullptr ? plater->canvas3D() : nullptr;
+    const bool  in_3d  = plater != nullptr && plater->is_view3D_shown();
+    const bool  has_selection = view3d != nullptr && ! view3d->get_selection().is_empty();
+    // SlipperSlopper: in move mode the puck moves the selected objects, in the 3D view, with no tool open.
+    const bool  move_objects = m_move_mode && in_3d && has_selection &&
+        view3d->get_gizmos_manager().get_current_type() == GLGizmosManager::Undefined;
+
+    Vec3d  move = Vec3d::Zero();
+    double turn = 0.;
+    bool   changed = false;
+    if (move_objects && m_move_kind == MoveKind::None) {
+        // A real cap never moves along one axis only, so a gesture either moves or turns the objects:
+        // whichever is larger when it starts. It stays that until the gesture ends (one undo step per gesture).
+        double slide = 0., twist = 0.;
+        for (const State::QueueItem &item : input_queue) {
+            if (item.is_translation())
+                slide += Vec2d(item.vector.x(), params.swap_yz ? - item.vector.z() : item.vector.y()).norm();
+            else if (item.is_rotation())
+                twist += std::abs(params.swap_yz ? item.vector.y() : item.vector.z());
+        }
+        if (slide > 0. || twist > 0.)
+            m_move_kind = twist > slide ? MoveKind::Turn : MoveKind::Move;
+    }
+    for (const State::QueueItem &input_queue_item : input_queue) {
+        if (input_queue_item.is_translation()) {
+            Vec3d translation = params.swap_yz ? Vec3d(input_queue_item.vector.x(), - input_queue_item.vector.z(), input_queue_item.vector.y()) : input_queue_item.vector;
+            if (move_objects) {
+                if (m_move_kind != MoveKind::Move)
+                    continue;
+                // The objects follow the cap as the view does in the camera mode above (the scene follows the cap there):
+                // cap to the right, the objects go right on the screen; cap pulled towards you (+y, which zooms in),
+                // they come towards the camera along the bed.
+                Vec3d right   = camera.get_dir_right();   right.z() = 0.;
+                Vec3d forward = camera.get_dir_forward(); forward.z() = 0.;
+                if (forward.norm() < 0.2) {
+                    // Looking straight down: forward on the puck is up on the screen.
+                    forward = camera.get_dir_up(); forward.z() = 0.;
+                }
+                if (right.norm() > EPSILON)   right.normalize();
+                if (forward.norm() > EPSILON) forward.normalize();
+                const double mm_per_unit = 0.125 * params.translation.scale / Params::DefaultTranslationScale;
+                move -= mm_per_unit * (translation.x() * right + translation.y() * forward);
+            } else {
+                double zoom_factor = camera.min_zoom() / camera.get_zoom();
+                camera.set_target(camera.get_target() + zoom_factor * params.translation.scale * (translation.x() * camera.get_dir_right() + translation.z() * camera.get_dir_up()));
+                if (translation.y() != 0.0)
+                    camera.update_zoom(params.zoom.scale * translation.y());
+            }
+            changed = true;
+        } else if (input_queue_item.is_rotation()) {
+            Vec3d rot = params.rotation.scale * input_queue_item.vector * (PI / 180.);
+            if (params.swap_yz)
+                rot = Vec3d(rot.x(), -rot.z(), rot.y());
+            if (move_objects) {
+                // Twisting the cap turns the objects around Z, the same way as the view turns in the camera mode
+                // (a clockwise twist seen from above turns the scene clockwise there).
+                if (m_move_kind == MoveKind::Turn)
+                    turn -= rot.z();
+            } else if (! m_rotation_locked) {
+                const Vec3d local(rot.x(), - rot.z(), rot.y());
+                if (params.orbit_selection && in_3d && has_selection)
+                    camera.rotate_local_around_pivot(local, view3d->get_selection().get_bounding_box().center());
+                else
+                    camera.rotate_local_around_target(local);
+            }
+            changed = true;
+        } else if (input_queue_item.is_marker()) {
+            this->sim_log((unsigned int)input_queue_item.vector.x(), camera);
+        } else {
+            assert(input_queue_item.is_buttons());
+            const unsigned int button = input_queue_item.type_or_buttons;
+            m_buttons_seen.insert(button);
+            m_last_button = int(button);
+            if (params.buttons_enabled) {
+                if (auto it = params.button_actions.find(button); it != params.button_actions.end())
+                    this->run_action(it->second, camera);
+            }
+            changed = true;
+        }
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (! move.isApprox(Vec3d::Zero()) || turn != 0.) {
+        view3d->mouse3d_transform_selection(move, turn);
+        m_move_pending = true;
+        m_moved  |= ! move.isApprox(Vec3d::Zero());
+        m_turned |= turn != 0.;
+        m_last_move_time = now;
+    }
+    // The device sends nothing when the cap is let go, so a move ends after a short pause.
+    if (m_move_pending && view3d != nullptr && (! move_objects || now - m_last_move_time > std::chrono::milliseconds(300))) {
+        view3d->mouse3d_transform_finished(m_moved, m_turned);
+        m_move_pending = m_moved = m_turned = false;
+        m_move_kind = MoveKind::None;
+        changed = true;
+    }
+
+    if (! m_move_pending && ! move_objects)
+        m_move_kind = MoveKind::None;
+    // Keep the idle loop running while a move waits to be finished.
+    return changed || m_move_pending;
 }
+
+const std::vector<std::pair<std::string, std::string>>& Mouse3DController::mouse3d_actions()
+{
+    static const std::vector<std::pair<std::string, std::string>> actions = {
+        { "none",            _u8L("Nothing") },
+        { "fit",             _u8L("Fit view (Z)") },
+        { "bed",             _u8L("Show the whole bed") },
+        { "view_iso",        _u8L("View: Iso (0)") },
+        { "view_top",        _u8L("View: Top (1)") },
+        { "view_bottom",     _u8L("View: Bottom (2)") },
+        { "view_front",      _u8L("View: Front (3)") },
+        { "view_rear",       _u8L("View: Rear (4)") },
+        { "view_left",       _u8L("View: Left (5)") },
+        { "view_right",      _u8L("View: Right (6)") },
+        { "roll",            _u8L("Roll the view 90°") },
+        { "preview",         _u8L("Switch 3D view / Preview (Tab)") },
+        { "move_mode",       _u8L("Puck moves the objects: on/off") },
+        { "lock_rotation",   _u8L("Lock rotation: on/off") },
+        { "orbit_selection", _u8L("Turn around the selection: on/off") },
+        { "escape",          _u8L("Deselect / close tool (Esc)") },
+        { "zoom_in",         _u8L("Zoom in") },
+        { "zoom_out",        _u8L("Zoom out") },
+        { "settings",        _u8L("3D mouse settings (Ctrl+M)") },
+    };
+    return actions;
+}
+
+// Default actions, filled in when the buttons are switched on for a device with none set yet.
+// Button numbers as in State::update_buttons(); a number the device does not have is harmless.
+static std::map<unsigned int, std::string> default_button_actions()
+{
+    return {
+        { 0, "move_mode" }, { 1, "fit" }, { 2, "view_top" }, { 4, "view_right" }, { 5, "view_front" }, { 8, "roll" },
+        { 10, "view_iso" }, { 12, "view_iso" }, { 13, "preview" }, { 14, "bed" }, { 15, "orbit_selection" },
+        { 22, "escape" }, { 26, "lock_rotation" },
+    };
+}
+
+// What a button number usually is, for the settings dialog only.
+static std::string button_hint(unsigned int button)
+{
+    switch (button) {
+    case 0:  return "Menu / left";
+    case 1:  return "Fit / right";
+    case 2:  return "T";
+    case 4:  return "R";
+    case 5:  return "F";
+    case 8:  return "Roll";
+    case 10: return "ISO";
+    case 22: return "Esc";
+    case 23: return "Alt";
+    case 24: return "Shift";
+    case 25: return "Ctrl";
+    case 26: return "Lock";
+    default: return (button >= 12 && button <= 21) ? std::to_string(button - 11) : std::string();
+    }
+}
+
+void Mouse3DController::toggle_mode(bool& mode, const std::string& on_text, const std::string& off_text)
+{
+    mode = ! mode;
+    if (Plater *plater = wxGetApp().plater(); plater != nullptr)
+        plater->get_notification_manager()->push_notification(NotificationType::CustomNotification,
+            NotificationManager::NotificationLevel::RegularNotificationLevel, mode ? on_text : off_text);
+}
+
+// Runs a button's action. UI thread (from apply()).
+void Mouse3DController::run_action(const std::string& action, Camera& camera)
+{
+    Plater *plater = wxGetApp().plater();
+    if (plater == nullptr)
+        return;
+    GLCanvas3D *canvas = plater->get_current_canvas3D();
+    if (canvas == nullptr)
+        return;
+
+    if (action == "fit") {
+        if (plater->is_view3D_shown()) {
+            if (! canvas->get_selection().is_empty())
+                canvas->zoom_to_selection();
+            else
+                canvas->zoom_to_volumes();
+        } else
+            canvas->zoom_to_gcode();
+    } else if (action == "bed")
+        canvas->zoom_to_bed();
+    else if (boost::starts_with(action, "view_"))
+        canvas->select_view(action.substr(5));
+    else if (action == "roll")
+        camera.rotate_local_around_target(Vec3d(0., 0., -0.5 * PI));
+    else if (action == "preview")
+        wxGetApp().CallAfter([]() {
+            if (Plater *p = wxGetApp().plater(); p != nullptr)
+                p->select_view_3D(p->is_preview_shown() ? "3D" : "Preview");
+        });
+    else if (action == "move_mode")
+        this->toggle_mode(m_move_mode, _u8L("3D mouse: the puck moves the selected objects."), _u8L("3D mouse: the puck moves the view."));
+    else if (action == "lock_rotation")
+        this->toggle_mode(m_rotation_locked, _u8L("3D mouse: rotation locked."), _u8L("3D mouse: rotation unlocked."));
+    else if (action == "orbit_selection") {
+        std::scoped_lock<std::mutex> lock(m_params_ui_mutex);
+        bool orbit = m_params_ui.orbit_selection;
+        this->toggle_mode(orbit, _u8L("3D mouse: the view turns around the selection."), _u8L("3D mouse: the view turns around its centre."));
+        m_params_ui.orbit_selection = m_params.orbit_selection = orbit;
+    } else if (action == "escape")
+        wxGetApp().CallAfter([]() {
+            Plater *p = wxGetApp().plater();
+            if (p == nullptr || p->canvas3D() == nullptr)
+                return;
+            if (p->canvas3D()->get_gizmos_manager().get_current_type() != GLGizmosManager::Undefined)
+                p->canvas3D()->get_gizmos_manager().reset_all_states();
+            else
+                p->canvas3D()->deselect_all();
+            p->set_current_canvas_as_dirty();
+        });
+    else if (action == "zoom_in")
+        camera.update_zoom(1.0);
+    else if (action == "zoom_out")
+        camera.update_zoom(-1.0);
+    else if (action == "settings")
+        this->show_settings_dialog(! m_show_settings_dialog);
+
+    canvas->set_as_dirty();
+    canvas->request_extra_frame();
+}
+
+#ifdef _WIN32
+// SlipperSlopper: a simulated 3D mouse for tests, as no device is at hand. It feeds raw HID reports through the same
+// code as a real device on Windows (handle_packet() on the UI thread), so decoding, button edges and the queue are
+// tested too. Script lines:
+//   w <ms>                     wait
+//   t <x> <y> <z>              translation report (raw values, about -350..350)
+//   r <x> <y> <z>              rotation report
+//   tr <x> <y> <z> <a> <b> <c> translation and rotation in one 13-byte report (wireless models)
+//   b <n>                      press and release button n
+//   hold <n> <reports>         send the pressed report several times, then release
+//   raw <hex bytes...>         any report, report id first
+//   rawwin <hex bytes...>      the same through handle_raw_input_win32(), as Windows delivers a real device's report
+//   rep <count> <line>         repeat a line, 10 ms apart
+//   set buttons|orbit|move|lock 0|1, set map <n> <action>, set clearmap
+//   select all|none
+//   log <label>                write the state to the log (SLIPPER_3DMOUSE_SIM_LOG) when the input so far is applied
+void Mouse3DController::sim_start(const std::string& script)
+{
+    m_sim = true;
+    m_device_str = "SIMULATED::spacemouse pro";
+    if (auto it = m_params_by_device.find(m_device_str); it != m_params_by_device.end())
+        m_params = m_params_ui = it->second;
+    else
+        m_params_by_device[m_device_str] = Params();
+    const char *log = std::getenv("SLIPPER_3DMOUSE_SIM_LOG");
+    m_sim_log = (log != nullptr && *log != 0) ? std::string(log) : script + ".log";
+    m_connected = true;
+    m_sim_thread = std::thread([this, script]() { this->sim_run(script); });
+}
+
+void Mouse3DController::sim_run(std::string script)
+{
+    auto send = [this](std::vector<unsigned char> bytes) {
+        wxGetApp().CallAfter([this, bytes]() {
+            DataPacketRaw packet{};
+            std::copy_n(bytes.begin(), std::min(bytes.size(), packet.size()), packet.begin());
+            handle_packet(packet, int(bytes.size()), m_params, m_state);
+            if (Plater *p = wxGetApp().plater(); p != nullptr)
+                p->set_current_canvas_as_dirty();
+            wxWakeUpIdle();
+        });
+    };
+    auto axes = [](unsigned char id, int a, int b, int c) {
+        std::vector<unsigned char> out{ id };
+        for (int v : { a, b, c }) { out.push_back((unsigned char)(v & 0xff)); out.push_back((unsigned char)((v >> 8) & 0xff)); }
+        return out;
+    };
+    auto button = [](int n, bool down) {
+        std::vector<unsigned char> out(7, 0);
+        out[0] = 3;
+        if (down && n >= 0 && n < 48)
+            out[1 + n / 8] = (unsigned char)(1u << (n % 8));
+        return out;
+    };
+    auto sleep_ms = [this](int ms) {
+        for (int t = 0; t < ms && ! m_sim_stop; t += 10)
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min(10, ms - t)));
+    };
+    std::function<void(const std::vector<std::string>&)> run_line = [&](const std::vector<std::string>& w) {
+        if (w.empty() || w[0].empty() || w[0][0] == '#')
+            return;
+        auto num = [&w](size_t i) { return i < w.size() ? std::atoi(w[i].c_str()) : 0; };
+        const std::string &cmd = w[0];
+        if (cmd == "w")
+            sleep_ms(num(1));
+        else if (cmd == "t" || cmd == "r")
+            send(axes(cmd == "t" ? 1 : 2, num(1), num(2), num(3)));
+        else if (cmd == "tr") {
+            // One 13-byte report with translation and rotation, as wireless models send.
+            std::vector<unsigned char> bytes = axes(1, num(1), num(2), num(3));
+            const std::vector<unsigned char> rot = axes(2, num(4), num(5), num(6));
+            bytes.insert(bytes.end(), rot.begin() + 1, rot.end());
+            send(bytes);
+        }
+        else if (cmd == "b") {
+            send(button(num(1), true));
+            send(button(num(1), false));
+        } else if (cmd == "hold") {
+            for (int i = 0; i < std::max(1, num(2)); ++i)
+                send(button(num(1), true));
+            send(button(num(1), false));
+        } else if (cmd == "raw" || cmd == "rawwin") {
+            std::vector<unsigned char> bytes;
+            for (size_t i = 1; i < w.size(); ++i)
+                bytes.push_back((unsigned char)std::strtol(w[i].c_str(), nullptr, 16));
+            if (cmd == "raw")
+                send(bytes);
+            else
+                // Through the Windows raw input handler, as a real device's report arrives.
+                wxGetApp().CallAfter([this, bytes]() {
+                    this->handle_raw_input_win32(bytes.data(), int(bytes.size()));
+                    if (Plater *p = wxGetApp().plater(); p != nullptr)
+                        p->set_current_canvas_as_dirty();
+                    wxWakeUpIdle();
+                });
+        } else if (cmd == "rep") {
+            const std::vector<std::string> rest(w.begin() + std::min<size_t>(2, w.size()), w.end());
+            for (int i = 0; i < num(1) && ! m_sim_stop; ++i) {
+                run_line(rest);
+                sleep_ms(10);
+            }
+        } else if (cmd == "set" && w.size() >= 2) {
+            const std::string what = w[1];
+            const std::string action = w.size() > 3 ? w[3] : std::string();
+            const int value = num(2);
+            wxGetApp().CallAfter([this, what, value, action]() {
+                std::scoped_lock<std::mutex> lock(m_params_ui_mutex);
+                if (what == "buttons") {
+                    m_params_ui.buttons_enabled = value != 0;
+                    if (m_params_ui.buttons_enabled && m_params_ui.button_actions.empty())
+                        m_params_ui.button_actions = default_button_actions();
+                } else if (what == "orbit")
+                    m_params_ui.orbit_selection = value != 0;
+                else if (what == "map")
+                    m_params_ui.button_actions[unsigned(value)] = action;
+                else if (what == "clearmap")
+                    m_params_ui.button_actions.clear();
+                else if (what == "move")
+                    m_move_mode = value != 0;
+                else if (what == "lock")
+                    m_rotation_locked = value != 0;
+                m_params_ui_changed = true;
+                // Apply the change now, before the next input (apply() copies the parameters).
+                wxWakeUpIdle();
+            });
+        } else if (cmd == "select" && w.size() >= 2) {
+            const bool all = w[1] == "all";
+            wxGetApp().CallAfter([all]() {
+                if (Plater *p = wxGetApp().plater(); p != nullptr) {
+                    if (all) p->select_all(); else p->deselect_all();
+                }
+            });
+        } else if (cmd == "log") {
+            std::string label;
+            for (size_t i = 1; i < w.size(); ++i)
+                label += (i > 1 ? " " : "") + w[i];
+            wxGetApp().CallAfter([this, label]() {
+                m_sim_markers.push_back(label);
+                m_state.append_marker(unsigned(m_sim_markers.size() - 1));
+                if (Plater *p = wxGetApp().plater(); p != nullptr)
+                    p->set_current_canvas_as_dirty();
+                wxWakeUpIdle();
+            });
+        }
+    };
+
+    std::ifstream in(script);
+    std::string line;
+    while (! m_sim_stop && std::getline(in, line)) {
+        boost::trim(line);
+        std::vector<std::string> words;
+        if (! line.empty())
+            boost::split(words, line, boost::is_any_of(" \t"), boost::token_compress_on);
+        run_line(words);
+    }
+}
+
+// Writes the state that the tests check. UI thread, in order with the input (a marker in the queue).
+void Mouse3DController::sim_log(unsigned int marker, Camera& camera)
+{
+    if (! m_sim || marker >= m_sim_markers.size())
+        return;
+    Plater *plater = wxGetApp().plater();
+    std::ofstream out(m_sim_log, std::ios::app);
+    auto v3 = [](const Vec3d& v) { char buf[96]; snprintf(buf, sizeof(buf), "(%.3f %.3f %.3f)", v.x(), v.y(), v.z()); return std::string(buf); };
+    out << m_sim_markers[marker]
+        << " | view=" << (plater->is_preview_shown() ? "Preview" : "3D")
+        << " target=" << v3(camera.get_target()) << " forward=" << v3(camera.get_dir_forward()) << " up=" << v3(camera.get_dir_up())
+        << " zoom=" << camera.get_zoom()
+        << " move=" << m_move_mode << " lock=" << m_rotation_locked << " orbit=" << m_params.orbit_selection
+        << " buttons=" << m_params.buttons_enabled << " last_button=" << m_last_button;
+    const Selection &selection = plater->canvas3D()->get_selection();
+    out << " selected=" << selection.get_volume_idxs().size();
+    if (! selection.is_empty()) {
+        const Vec3d c = selection.get_bounding_box().center();
+        out << " sel_center=" << v3(c) << " sel_center_eye=" << v3(camera.get_view_matrix() * c);
+    }
+    if (! plater->model().objects.empty() && ! plater->model().objects.front()->instances.empty()) {
+        const ModelInstance *inst = plater->model().objects.front()->instances.front();
+        // Heading of the object's X axis on the bed, in degrees (Euler angles can show the same turn in another form).
+        const Vec3d x_axis = inst->get_matrix().linear() * Vec3d::UnitX();
+        out << " object0=" << v3(inst->get_offset()) << " object0_heading=" << std::atan2(x_axis.y(), x_axis.x()) * 180. / PI;
+    }
+    std::string undo;
+    plater->undo_redo_topmost_string_getter(true, undo);
+    out << " undo=\"" << undo << "\"" << " gizmo=" << int(plater->canvas3D()->get_gizmos_manager().get_current_type()) << "\n";
+}
+#else
+void Mouse3DController::sim_start(const std::string&) {}
+void Mouse3DController::sim_run(std::string) {}
+void Mouse3DController::sim_log(unsigned int, Camera&) {}
+#endif // _WIN32
 
 void Mouse3DController::render_settings_dialog(GLCanvas3D& canvas) const
 {
@@ -514,6 +980,56 @@ void Mouse3DController::render_settings_dialog(GLCanvas3D& canvas) const
                 params_copy.swap_yz = swap_yz;
                 params_changed = true;
             }
+
+            // SlipperSlopper options.
+            bool orbit_selection = params_copy.orbit_selection;
+            if (ImGuiPureWrap::checkbox(_u8L("Turn around the selected objects"), orbit_selection)) {
+                params_copy.orbit_selection = orbit_selection;
+                params_changed = true;
+            }
+            ImGuiPureWrap::checkbox(_u8L("Puck moves the selected objects"), m_move_mode);
+            ImGuiPureWrap::checkbox(_u8L("Lock rotation"), m_rotation_locked);
+
+            ImGui::Separator();
+            ImGuiPureWrap::text_colored(color, _u8L("Buttons:"));
+            bool buttons_enabled = params_copy.buttons_enabled;
+            if (ImGuiPureWrap::checkbox(_u8L("Use the buttons in " SLIC3R_APP_NAME), buttons_enabled)) {
+                params_copy.buttons_enabled = buttons_enabled;
+                if (buttons_enabled && params_copy.button_actions.empty())
+                    params_copy.button_actions = default_button_actions();
+                params_changed = true;
+            }
+            if (params_copy.buttons_enabled) {
+                ImGuiPureWrap::text(_u8L("Press a button on the 3D mouse to show it here."));
+                ImGuiPureWrap::text(_u8L("If the 3Dconnexion driver also reacts to it, set it to do nothing there."));
+                std::set<unsigned int> rows = m_buttons_seen;
+                rows.insert(0);
+                rows.insert(1);
+                const auto &actions = mouse3d_actions();
+                std::vector<const char*> labels;
+                for (const auto &action : actions)
+                    labels.push_back(action.second.c_str());
+                for (unsigned int button : rows) {
+                    const std::string hint = button_hint(button);
+                    const std::string name = _u8L("Button") + " " + std::to_string(button) + (hint.empty() ? "" : " (" + hint + ")");
+                    int current = 0;
+                    if (auto it = params_copy.button_actions.find(button); it != params_copy.button_actions.end())
+                        for (size_t i = 0; i < actions.size(); ++i)
+                            if (actions[i].first == it->second)
+                                current = int(i);
+                    ImGuiPureWrap::text(name);
+                    ImGui::SameLine(imgui.scaled(9.f));
+                    ImGui::PushItemWidth(imgui.scaled(14.f));
+                    if (ImGui::Combo(("##button" + std::to_string(button)).c_str(), &current, labels.data(), int(labels.size()))) {
+                        params_copy.button_actions[button] = actions[size_t(current)].first;
+                        params_changed = true;
+                    }
+                    ImGui::PopItemWidth();
+                }
+            }
+            const std::string report = m_state.last_button_report();
+            ImGuiPureWrap::text(_u8L("Last button") + ": " + (m_last_button < 0 ? std::string("-") : std::to_string(m_last_button)) +
+                "   " + _u8L("report") + ": " + (report.empty() ? std::string("-") : report));
 
 #if ENABLE_3DCONNEXION_DEVICES_DEBUG_OUTPUT
             ImGui::Separator();
@@ -659,6 +1175,11 @@ bool Mouse3DController::handle_input(const DataPacketAxis& packet)
 void Mouse3DController::init()
 {
 #ifdef _WIN32
+    if (const char *sim = std::getenv("SLIPPER_3DMOUSE_SIM"); sim != nullptr && *sim != 0) {
+        // SlipperSlopper: simulated device for tests, instead of a real one.
+        this->sim_start(sim);
+        return;
+    }
     m_device_str = detect_attached_device();
     if (!m_device_str.empty()) {
         m_connected = true;
@@ -685,6 +1206,12 @@ void Mouse3DController::init()
 // Closing the application.
 void Mouse3DController::shutdown()
 {
+#ifdef _WIN32
+    if (m_sim_thread.joinable()) {
+        m_sim_stop = true;
+        m_sim_thread.join();
+    }
+#endif // _WIN32
     if (m_thread.joinable()) {
     	// Stop the worker thread, if running.
     	{
@@ -1055,12 +1582,35 @@ void Mouse3DController::collect_input()
 #ifdef _WIN32
 bool Mouse3DController::handle_raw_input_win32(const unsigned char *data, const int packet_length)
 {
-    if (! wxGetApp().IsActive())
+    if (! m_sim && ! wxGetApp().IsActive())
         return false;
 
+    // SlipperSlopper: input from a device that was not recognised by name (an unlisted model): give it a name,
+    // so its settings are saved and loaded.
+    if (m_device_str.empty()) {
+        m_device_str = "3DCONNEXION::unlisted device";
+        std::scoped_lock<std::mutex> lock(m_params_ui_mutex);
+        if (auto it_params = m_params_by_device.find(m_device_str); it_params != m_params_by_device.end())
+            m_params = m_params_ui = it_params->second;
+        else
+            m_params_by_device[m_device_str] = m_params_ui;
+    }
+
+    // SlipperSlopper: a button report (id 3) of another length than the motion reports: decode its buttons directly,
+    // so every model's buttons reach the settings dialog (it shows the last report) and can be assigned.
+    if (packet_length >= 2 && data[0] == 3 && packet_length != 7 && packet_length != 13) {
+        if (m_state.update_buttons(data, size_t(packet_length), m_params.buttons_enabled, m_params.input_queue_max_size)) {
+            wxGetApp().plater()->set_current_canvas_as_dirty();
+            wxWakeUpIdle();
+        }
+        m_connected = true;
+        return true;
+    }
+
     if (packet_length == 7 || packet_length == 13) {
-        DataPacketRaw packet;
-    	memcpy(packet.data(), data, packet_length);
+        // Zero the rest: a short report must not leave stack garbage to be read as buttons.
+        DataPacketRaw packet{};
+    	memcpy(packet.data(), data, std::min<size_t>(packet_length, packet.size()));
         handle_packet(packet, packet_length, m_params, m_state);
         m_connected = true;
     }
@@ -1120,7 +1670,7 @@ bool Mouse3DController::handle_packet(const DataPacketRaw& packet, const int pac
         }
     case 3: // Button
         {
-            if (params.buttons_enabled && handle_packet_button(packet, packet.size() - 1, params, state_in_out))
+            if (handle_packet_button(packet, packet_length, params, state_in_out))
                 return true;
 
             break;
@@ -1191,23 +1741,7 @@ bool Mouse3DController::handle_packet_rotation(const DataPacketRaw& packet, unsi
 // Unpack raw 3DConnexion HID packet, decode button state into state_in_out. Called by handle_input() from the worker thread.
 bool Mouse3DController::handle_packet_button(const DataPacketRaw& packet, unsigned int packet_size, const Params &params, State &state_in_out)
 {
-    unsigned int data = 0;
-    for (unsigned int i = 1; i < packet_size; ++i)
-    {
-        data |= packet[i] << 8 * (i - 1);
-    }
-
-    const std::bitset<32> data_bits{ data };
-    for (size_t i = 0; i < data_bits.size(); ++i)
-    {
-        if (data_bits.test(i))
-        {
-            state_in_out.append_button((unsigned int)i, params.input_queue_max_size);
-            return true;
-        }
-    }
-
-    return false;
+    return state_in_out.update_buttons(packet.data(), std::min<size_t>(packet_size, packet.size()), params.buttons_enabled, params.input_queue_max_size);
 }
 
 #endif //__APPLE__

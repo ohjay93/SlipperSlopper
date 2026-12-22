@@ -18,6 +18,10 @@
 #include <thread>
 #include <vector>
 #include <chrono>
+#include <set>
+#include <map>
+#include <array>
+#include <deque>
 #include <condition_variable>
 
 
@@ -65,6 +69,11 @@ class Mouse3DController
         size_t 					 input_queue_max_size { 15 };
         // Whether to swap Y/Z axes or not.
         bool 					 swap_yz{ false };
+        // SlipperSlopper, saved per device, off by default:
+        // turn the view around the selected objects instead of around the camera target.
+        bool                     orbit_selection{ false };
+        // What each button does: raw button number (bit in the HID button report) -> action id (see mouse3d_actions()).
+        std::map<unsigned int, std::string> button_actions;
     };
 
 	// Queue of the 3DConnexion input events (translations, rotations, button presses).
@@ -78,13 +87,17 @@ class Mouse3DController
 
             bool 			 is_translation() const { return this->type_or_buttons == TranslationType; }
             bool 			 is_rotation() const { return this->type_or_buttons == RotationType; }
-            bool 			 is_buttons() const { return ! this->is_translation() && ! this->is_rotation(); }
+            static QueueItem marker(unsigned int index) { QueueItem out; out.vector = Vec3d(double(index), 0., 0.); out.type_or_buttons = MarkerType; return out; }
+            bool 			 is_marker() const { return this->type_or_buttons == MarkerType; }
+            bool 			 is_buttons() const { return ! this->is_translation() && ! this->is_rotation() && ! this->is_marker(); }
 
             Vec3d        	 vector;
             unsigned int 	 type_or_buttons;
 
             static constexpr unsigned int TranslationType = std::numeric_limits<unsigned int>::max();
             static constexpr unsigned int RotationType    = TranslationType - 1;
+            // SlipperSlopper: a point in a simulated input script, to log the state there.
+            static constexpr unsigned int MarkerType      = TranslationType - 2;
         };
 
     private:
@@ -109,6 +122,14 @@ class Mouse3DController
         void append_translation(const Vec3d& translation, size_t input_queue_max_size);
         void append_rotation(const Vec3f& rotation, size_t input_queue_max_size);
         void append_button(unsigned int id, size_t input_queue_max_size);
+        void append_marker(unsigned int index);
+        // SlipperSlopper: decode a HID button report (report id in data[0]) and queue the buttons that went down since
+        // the last report. Remembers the report for the settings dialog. Returns true if a button was queued.
+        bool update_buttons(const unsigned char* data, size_t length, bool enabled, size_t input_queue_max_size);
+        // Last button report and last pressed button, for the settings dialog.
+        std::string last_button_report() const { std::scoped_lock<std::mutex> lock(m_diag_mutex); return m_last_button_report; }
+        // Moves the queued input out of the state.
+        std::deque<QueueItem> take_queue();
 
 #ifdef WIN32
         // Called by GLCanvas3D::on_mouse_wheel(wxMouseEvent& evt)
@@ -129,9 +150,11 @@ class Mouse3DController
         std::atomic<size_t> input_queue_max_size_achieved;
 #endif // ENABLE_3DCONNEXION_DEVICES_DEBUG_OUTPUT
 
-        // Apply the 3DConnexion events stored in the input queue, reset the input queue.
-        // Returns true if any change to the camera took place.
-        bool apply(const Params &params, Camera& camera);
+    private:
+        // Button bytes of the last button report, to fire only on buttons that went down.
+        std::array<unsigned char, 32> m_prev_buttons{};
+        mutable std::mutex    m_diag_mutex;
+        std::string           m_last_button_report;
     };
 
     // Background thread works with this copy.
@@ -165,6 +188,28 @@ class Mouse3DController
 	std::mutex 			m_stop_condition_mutex;
    	std::condition_variable m_stop_condition;
 #endif
+
+    // SlipperSlopper: modes switched by buttons or the settings dialog, not saved. UI thread only.
+    // The puck moves and turns the selected objects instead of the view.
+    mutable bool        m_move_mode { false };
+    // The puck does not turn the view.
+    mutable bool        m_rotation_locked { false };
+    // Buttons pressed this session, shown in the settings dialog. UI thread only.
+    mutable std::set<unsigned int> m_buttons_seen;
+    mutable int         m_last_button { -1 };
+    // Objects moved by the puck: the move ends after a short pause, then it is committed as one undo step.
+    bool                m_move_pending { false };
+    bool                m_moved { false };
+    bool                m_turned { false };
+    enum class MoveKind { None, Move, Turn };
+    MoveKind            m_move_kind { MoveKind::None };
+    std::chrono::steady_clock::time_point m_last_move_time;
+    // Simulated 3D mouse for tests: SLIPPER_3DMOUSE_SIM=<script>, results in SLIPPER_3DMOUSE_SIM_LOG.
+    bool                m_sim { false };
+    std::thread         m_sim_thread;
+    std::atomic<bool>   m_sim_stop { false };
+    std::string         m_sim_log;
+    std::vector<std::string> m_sim_markers;
 
    	// Is the ImGUI dialog shown? Accessed from UI thread only.
     mutable bool 		m_show_settings_dialog { false };
@@ -212,12 +257,21 @@ public:
     // Apply the received 3DConnexion mouse events to the camera. Called from the UI rendering thread.
     bool apply(Camera& camera);
 
+    // SlipperSlopper: actions that buttons can do: id and label.
+    static const std::vector<std::pair<std::string, std::string>>& mouse3d_actions();
+
     bool is_settings_dialog_shown() const { return m_show_settings_dialog; }
     void show_settings_dialog(bool show) { m_show_settings_dialog = show && this->connected(); }
     void render_settings_dialog(GLCanvas3D& canvas) const;
 
-#if ! __APPLE__
 private:
+    void run_action(const std::string& action, Camera& camera);
+    void toggle_mode(bool& mode, const std::string& on_text, const std::string& off_text);
+    void sim_start(const std::string& script);
+    void sim_run(std::string script);
+    void sim_log(unsigned int marker, Camera& camera);
+
+#if ! __APPLE__
     bool connect_device();
     void disconnect_device();
 

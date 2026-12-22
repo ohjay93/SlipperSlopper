@@ -130,6 +130,9 @@ public:
 
     // rotate the camera around three axes parallel to the camera local axes and passing through m_target
     void rotate_local_around_target(const Vec3d& rotation_rad);
+    // SlipperSlopper: the same rotation around another point (a 3D mouse turning around the selection).
+    // The pivot stays where it is on the screen; the target moves along so later panning and zooming work as before.
+    void rotate_local_around_pivot(const Vec3d& rotation_rad, const Vec3d& pivot);
 
     // returns true if the camera z axis (forward) is pointing in the negative direction of the world z axis
     bool is_looking_downward() const { return get_dir_forward().dot(Vec3d::UnitZ()) < 0.0; }

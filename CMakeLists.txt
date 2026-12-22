@@ -623,6 +623,12 @@ if(SLIC3R_BUILD_SANDBOXES)
     add_subdirectory(sandboxes)
 endif()
 
+# SloppyBoat Slicer: the hole-walls check tool (a development aid, not part of the packages; our build script turns it on).
+option(SLIPPER_BUILD_CHECKS "Build SloppyBoat Slicer's check tools" OFF)
+if(SLIPPER_BUILD_CHECKS)
+    add_subdirectory(sandboxes/holewalls_check)
+endif()
+
 if(SLIC3R_BUILD_TESTS)
     add_subdirectory(tests)
 endif()

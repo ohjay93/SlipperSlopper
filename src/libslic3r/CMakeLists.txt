@@ -282,6 +282,8 @@ set(SLIC3R_SOURCES
     MeshNormals.cpp
     Measure.hpp
     Measure.cpp
+    HoleWalls.hpp
+    HoleWalls.cpp
     MeasureUtils.hpp
     CustomGCode.cpp
     CustomGCode.hpp

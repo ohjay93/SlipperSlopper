@@ -4300,6 +4300,38 @@ void GLCanvas3D::set_tooltip(const std::string& tooltip)
         m_tooltip.set_text(tooltip);
 }
 
+void GLCanvas3D::mouse3d_transform_selection(const Vec3d& displacement, double angle_z_rad)
+{
+    if (m_selection.is_empty())
+        return;
+    if (! displacement.isApprox(Vec3d::Zero())) {
+        m_selection.setup_cache();
+        TransformationType trafo_type;
+        trafo_type.set_relative();
+        m_selection.translate(displacement, trafo_type);
+    }
+    if (angle_z_rad != 0.0) {
+        m_selection.setup_cache();
+        m_selection.rotate(Vec3d(0.0, 0.0, angle_z_rad), TransformationType(TransformationType::World_Relative_Joint));
+    }
+    m_dirty = true;
+}
+
+void GLCanvas3D::mouse3d_transform_finished(bool moved, bool turned)
+{
+    if (moved)
+        do_move(L("Move Object"));
+    if (turned)
+        do_rotate(L("Rotate Object"));
+    m_gizmos.update_data();
+    wxGetApp().obj_manipul()->set_dirty();
+    // Let the plater know that the dragging finished, so a delayed refresh of the scene with the background processing data is done.
+    post_event(SimpleEvent(EVT_GLCANVAS_MOUSE_DRAGGING_FINISHED));
+    // updates camera target constraints
+    refresh_camera_scene_box();
+    m_dirty = true;
+}
+
 void GLCanvas3D::do_move(const std::string& snapshot_type)
 {
     if (m_model == nullptr)

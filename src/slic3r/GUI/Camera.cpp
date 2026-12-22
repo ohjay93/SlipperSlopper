@@ -386,6 +386,22 @@ void Camera::rotate_local_around_target(const Vec3d& rotation_rad)
 	  }
 }
 
+void Camera::rotate_local_around_pivot(const Vec3d& rotation_rad, const Vec3d& pivot)
+{
+    const double angle = rotation_rad.norm();
+    if (std::abs(angle) > EPSILON) {
+        const double distance = get_distance();
+        // The pivot in eye coordinates, which the rotation must keep.
+        const Vec3d pivot_eye = m_view_matrix.translation() + m_view_rotation * pivot;
+        const Vec3d axis = m_view_rotation.conjugate() * rotation_rad.normalized();
+        m_view_rotation *= Eigen::Quaterniond(Eigen::AngleAxisd(angle, axis));
+        m_view_rotation.normalize();
+        m_view_matrix.fromPositionOrientationScale(m_view_rotation * (-pivot) + pivot_eye, m_view_rotation, Vec3d(1., 1., 1.));
+        m_target = get_position() + distance * get_dir_forward();
+        update_zenit();
+    }
+}
+
 std::pair<double, double> Camera::calc_tight_frustrum_zs_around(const BoundingBoxf3& box)
 {
     std::pair<double, double> ret;

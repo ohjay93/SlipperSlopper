@@ -594,9 +594,11 @@ void MainFrame::update_title()
     	}
     }
 
-    title += wxString(build_id);
+    // SloppyBoat Slicer: "SloppyBoat Slicer Beta 2 based on PrusaSlicer 2.9.8" in the editor.
     if (wxGetApp().is_editor())
-        title += (" " + _L("based on Slic3r"));
+        title += wxString(SLIPPER_VERSION_LINE);
+    else
+        title += wxString(build_id);
 
     SetTitle(title);
 }

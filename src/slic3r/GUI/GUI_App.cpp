@@ -299,13 +299,15 @@ private:
             title = wxGetApp().is_editor() ? SLIC3R_APP_NAME : GCODEVIEWER_APP_NAME;
 
             // dynamically get the version to display
-            version = _L("Version") + " " + std::string(SLIC3R_VERSION);
+            // SlipperSlopper: its own version first, then what it is based on.
+            version = wxGetApp().is_editor() ? wxString(SLIPPER_VERSION ", based on PrusaSlicer " SLIC3R_VERSION) :
+                                               _L("Version") + " " + std::string(SLIC3R_VERSION);
 
             // credits infornation
             // SlipperSlopper: the AGPL notice that this is a modified build (section 5a).
             credits = "\n" + title + " is an unofficial build of PrusaSlicer " SLIC3R_VERSION ", modified by Joachim Svela with Paul Tsigakis, December 2026. "
                 "Not made or supported by Prusa Research.\n"
-                "Source: github.com/ohjay93/SlipperSlopper\n\n"
+                "Source: github.com/ohjay93/SloppyBoat\n\n"
                 "PrusaSlicer is developed by Prusa Research and " +
                 _L("is based on Slic3r by Alessandro Ranellucci and the RepRap community.") + "\n\n" +
                 _L("Licensed under GNU AGPLv3.") + "\n";
@@ -704,11 +706,22 @@ static void register_win32_device_notification_event()
         auto plater = (main_frame == nullptr) ? nullptr : main_frame->plater();
 //        if (wParam == RIM_INPUTSINK && plater != nullptr && main_frame->IsActive()) {
         if (wParam == RIM_INPUT && plater != nullptr && main_frame->IsActive()) {
-        RAWINPUT raw;
-			UINT rawSize = sizeof(RAWINPUT);
-			::GetRawInputData((HRAWINPUT)lParam, RID_INPUT, &raw, &rawSize, sizeof(RAWINPUTHEADER));
-			if (raw.header.dwType == RIM_TYPEHID && plater->get_mouse3d_controller().handle_raw_input_win32(raw.data.hid.bRawData, raw.data.hid.dwSizeHid))
-				return true;
+            // SlipperSlopper: ask for the size first. A fixed RAWINPUT holds only 16 bytes of HID data on x64, so a longer
+            // report failed to copy and the old code then read an uninitialised struct. A message can also hold several reports.
+            UINT size = 0;
+            if (::GetRawInputData((HRAWINPUT)lParam, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) != 0 || size < sizeof(RAWINPUTHEADER))
+                return false;
+            std::vector<RAWINPUT> buffer(size / sizeof(RAWINPUT) + 1);
+            if (::GetRawInputData((HRAWINPUT)lParam, RID_INPUT, buffer.data(), &size, sizeof(RAWINPUTHEADER)) == (UINT)-1)
+                return false;
+            const RAWINPUT &raw = buffer.front();
+            if (raw.header.dwType == RIM_TYPEHID) {
+                bool handled = false;
+                for (DWORD i = 0; i < raw.data.hid.dwCount; ++ i)
+                    handled |= plater->get_mouse3d_controller().handle_raw_input_win32(raw.data.hid.bRawData + i * raw.data.hid.dwSizeHid, int(raw.data.hid.dwSizeHid));
+                if (handled)
+                    return true;
+            }
 		}
         return false;
     });

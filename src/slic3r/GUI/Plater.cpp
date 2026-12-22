@@ -66,6 +66,7 @@
 #include "libslic3r/Format/STL.hpp"
 #include "libslic3r/Format/AMF.hpp"
 #include "libslic3r/Format/3mf.hpp"
+#include "libslic3r/HoleWalls.hpp"
 #include "libslic3r/Format/OBJ.hpp"
 #include "libslic3r/GCode/ThumbnailData.hpp"
 #include "libslic3r/Model.hpp"
@@ -7070,6 +7071,15 @@ void Plater::on_config_change(const DynamicPrintConfig &config)
     if (bed_shape_changed)
         set_bed_shape();
 
+    // SlipperSlopper: hole walls are sized from the wall count, wall width, nozzle and layer height.
+    // When those change, size them again.
+    if (p->printer_technology == ptFFF) {
+        const DynamicPrintConfig full_config = wxGetApp().preset_bundle->full_config();
+        for (ModelObject *object : p->model.objects)
+            if (HoleWalls::refit(*object, full_config))
+                update_scheduled = true;
+    }
+
     if (update_scheduled)
         update();
 
@@ -7477,6 +7487,10 @@ void Plater::changed_mesh(int obj_idx)
 void Plater::changed_object(ModelObject &object){
     assert(object.get_model() == &p->model); // is object from same model?
     object.invalidate_bounding_box();
+
+    // SlipperSlopper: a hole's wall count may have been changed in the list on the right: size its walls again.
+    if (p->printer_technology == ptFFF)
+        HoleWalls::refit(object, wxGetApp().preset_bundle->full_config());
 
     // recenter and re - align to Z = 0
     object.ensure_on_bed(p->printer_technology != ptSLA);

@@ -874,6 +874,10 @@ public:
 
     // the following methods add a snapshot to the undo/redo stack, unless the given string is empty
     void do_move(const std::string& snapshot_type);
+    // SlipperSlopper: move and turn the selection with a 3D mouse (relative, in world XY and around Z),
+    // then finish it like a keyboard move: one undo step, sidebar and scene updated.
+    void mouse3d_transform_selection(const Vec3d& displacement, double angle_z_rad);
+    void mouse3d_transform_finished(bool moved, bool turned);
     void do_rotate(const std::string& snapshot_type);
     void do_scale(const std::string& snapshot_type);
     void do_mirror(const std::string& snapshot_type);

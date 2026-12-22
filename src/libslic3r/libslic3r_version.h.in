@@ -5,5 +5,8 @@
 #define SLIC3R_APP_KEY "@SLIC3R_APP_KEY@"
 #define SLIC3R_VERSION "@SLIC3R_VERSION@"
 #define SLIC3R_BUILD_ID "@SLIC3R_BUILD_ID@"
+// SlipperSlopper: its own version and the line shown in the title, splash and About.
+#define SLIPPER_VERSION "@SLIPPER_VERSION@"
+#define SLIPPER_VERSION_LINE SLIC3R_APP_NAME " " SLIPPER_VERSION " based on PrusaSlicer " SLIC3R_VERSION
 
 #endif /* __SLIC3R_VERSION_H */
